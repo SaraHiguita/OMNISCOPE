@@ -62,6 +62,49 @@ function runTests(args) {
   return result.status ?? 1;
 }
 
+/**
+ * Most characters of test-file arguments one `node --test` child may carry.
+ * Windows caps a whole command line at ~32K characters and spawning past it
+ * fails with ENAMETOOLONG, which the full suite (~1,900 files) always hits
+ * there; staying well under the cap keeps the chunk count — and therefore the
+ * extra interpreter startups — small on every platform.
+ */
+export const UNIT_TEST_BATCH_MAX_CHARS = 8192;
+
+/** Split `files`, in order, into batches fitting the command-line budget. */
+export function chunkTestFiles(files, maxChars = UNIT_TEST_BATCH_MAX_CHARS) {
+  const batches = [];
+  let batch = [];
+  let chars = 0;
+  for (const file of files) {
+    const cost = file.length + 2; // the separating space and a quote
+    if (batch.length && chars + cost > maxChars) {
+      batches.push(batch);
+      batch = [];
+      chars = 0;
+    }
+    batch.push(file);
+    chars += cost;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+/**
+ * Run `files` through `node --test` in command-line-sized batches, in order
+ * and to completion: a failing batch does not skip the rest, mirroring one
+ * `node --test` invocation reporting every file. `argsForBatch(batch, index)`
+ * builds each child's extra flags. Returns the first failing status, or 0.
+ */
+function runTestBatches(files, argsForBatch) {
+  let status = 0;
+  chunkTestFiles(files).forEach((batch, index) => {
+    const batchStatus = runTests([...argsForBatch(batch, index), ...batch]);
+    if (status === 0 && batchStatus !== 0) status = batchStatus;
+  });
+  return status;
+}
+
 /** Each test file's time, measured by `npm test -- --record-times`. */
 export const UNIT_TEST_TIMES = 'scripts/unit-test-times.json';
 
@@ -140,15 +183,14 @@ export function runUnitTests(argv = []) {
   const options = unitTestOptions(argv);
   const files = discoverUnitTestFiles();
   if (options.shard)
-    return runTests([
-      '--test',
-      ...shardFiles(files, readUnitTestTimes(), options.shard),
-    ]);
-  if (!options.recordTimes) return runTests(['--test', ...files]);
+    return runTestBatches(
+      shardFiles(files, readUnitTestTimes(), options.shard),
+      () => ['--test'],
+    );
+  if (!options.recordTimes) return runTestBatches(files, () => ['--test']);
   const directory = mkdtempSync(path.join(tmpdir(), 'unit-test-times-'));
-  const destination = path.join(directory, 'times.json');
   try {
-    const status = runTests([
+    const status = runTestBatches(files, (_batch, index) => [
       '--test',
       // Three files at a time, as on CI's four-core runners: with more at once
       // they contend, and the heavy files look heavier than they are there.
@@ -156,10 +198,14 @@ export function runUnitTests(argv = []) {
       '--test-reporter=spec',
       '--test-reporter-destination=stdout',
       '--test-reporter=./scripts/unit-test-times-reporter.mjs',
-      `--test-reporter-destination=${destination}`,
-      ...files,
+      `--test-reporter-destination=${path.join(directory, `times-${index}.json`)}`,
     ]);
-    const measured = JSON.parse(readFileSync(destination, 'utf8'));
+    const measured = {};
+    for (const name of readdirSync(directory).sort())
+      Object.assign(
+        measured,
+        JSON.parse(readFileSync(path.join(directory, name), 'utf8')),
+      );
     const sorted = Object.fromEntries(
       Object.keys(measured)
         .sort()

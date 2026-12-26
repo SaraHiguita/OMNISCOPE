@@ -4,7 +4,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  UNIT_TEST_BATCH_MAX_CHARS,
   UNIT_TEST_ROOTS,
+  chunkTestFiles,
   discoverUnitTestFiles,
   readUnitTestTimes,
   shardFiles,
@@ -114,6 +116,29 @@ test('the shares hold every file once and take about the same time', () => {
     Math.max(...shareTimes) - Math.min(...shareTimes) <= longestFile,
     `shares should differ by at most the longest file: ${shareTimes.join(', ')} ms`,
   );
+});
+
+test('batches keep every file once, in order, under the command-line budget', () => {
+  // One `node --test` child per batch: Windows refuses a command line past
+  // ~32K characters (ENAMETOOLONG), which the whole suite in a single spawn
+  // always exceeds there.
+  const files = discoverUnitTestFiles(repositoryRoot);
+  const batches = chunkTestFiles(files);
+  assert.deepEqual(batches.flat(), files);
+  assert.ok(batches.length > 1, 'the suite must actually be split');
+  for (const batch of batches) {
+    const chars = batch.reduce((sum, file) => sum + file.length + 2, 0);
+    assert.ok(
+      chars <= UNIT_TEST_BATCH_MAX_CHARS,
+      `batch of ${batch.length} files is ${chars} chars: ${batch[0]}`,
+    );
+  }
+  // A single file longer than the budget still runs, alone in its batch.
+  assert.deepEqual(chunkTestFiles(['a.test.mjs', 'toolong.test.mjs'], 8), [
+    ['a.test.mjs'],
+    ['toolong.test.mjs'],
+  ]);
+  assert.deepEqual(chunkTestFiles([]), []);
 });
 
 test('a file with no recorded time counts as the median', () => {
